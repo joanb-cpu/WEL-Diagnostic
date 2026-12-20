@@ -1,0 +1,181 @@
+name: Compiler WEL Diagnostic
+on:
+  push:
+    paths:
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Creer le projet Android
+        run: |
+          mkdir -p app/src/main/java/fr/joan/weldiagnostic
+          cat > settings.gradle <<'GRADLE'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'WELDiagnostic'
+          include ':app'
+          GRADLE
+          cat > app/build.gradle <<'GRADLE'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+              namespace 'fr.joan.weldiagnostic'
+              compileSdk 35
+              defaultConfig {
+                  applicationId 'fr.joan.weldiagnostic'
+                  minSdk 31
+                  targetSdk 35
+                  versionCode 1
+                  versionName '0.1'
+              }
+          }
+          GRADLE
+          cat > app/src/main/AndroidManifest.xml <<'XML'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.BLUETOOTH_CONNECT"/>
+            <uses-permission android:name="android.permission.TRANSMIT_IR"/>
+            <application android:label="WEL Diagnostic" android:allowBackup="false" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          XML
+          cat > app/src/main/java/fr/joan/weldiagnostic/MainActivity.java <<'JAVA'
+          package fr.joan.weldiagnostic;
+          import android.app.Activity;
+          import android.Manifest;
+          import android.bluetooth.*;
+          import android.content.*;
+          import android.content.pm.PackageManager;
+          import android.hardware.ConsumerIrManager;
+          import android.os.*;
+          import android.widget.*;
+          public class MainActivity extends Activity {
+            final String address = "30:07:2A:8E:25:B6";
+            TextView log;
+            Button start;
+            BluetoothGatt gatt;
+            Handler handler = new Handler(Looper.getMainLooper());
+            volatile boolean running = false;
+            void add(String s) { runOnUiThread(() -> log.append("\n" + s)); }
+            final BroadcastReceiver receiver = new BroadcastReceiver() {
+              public void onReceive(Context c, Intent i) {
+                if (!running || !BluetoothDevice.ACTION_UUID.equals(i.getAction())) return;
+                BluetoothDevice d = i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
+                if (d == null || !address.equalsIgnoreCase(d.getAddress())) return;
+                Parcelable[] uuids = i.getParcelableArrayExtra(BluetoothDevice.EXTRA_UUID);
+                add("SDP (reponse ou cache Android) :");
+                if (uuids == null || uuids.length == 0) add("Aucun UUID");
+                else for (Parcelable p : uuids) add(p.toString());
+              }
+            };
+            public void onCreate(Bundle b) {
+              super.onCreate(b);
+              LinearLayout root = new LinearLayout(this);
+              root.setOrientation(1); root.setPadding(24,96,24,48);
+              TextView title = new TextView(this);
+              title.setText("WEL-5YI-WRGB — Diagnostic"); title.setTextSize(23);
+              root.addView(title);
+              start = new Button(this); start.setText("Tester mon ampoule"); root.addView(start);
+              Button copy = new Button(this); copy.setText("Copier le rapport"); root.addView(copy);
+              ScrollView scroll = new ScrollView(this);
+              log = new TextView(this); log.setTextSize(16); log.setTextIsSelectable(true);
+              log.setText("Allume ton ampoule et connecte son audio. Puis lance le test.");
+              scroll.addView(log); root.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
+              setContentView(root);
+              start.setOnClickListener(v -> {
+                if(checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)!=PackageManager.PERMISSION_GRANTED)
+                  requestPermissions(new String[]{Manifest.permission.BLUETOOTH_CONNECT},1);
+                else test();
+              });
+              copy.setOnClickListener(v -> {
+                getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("WEL",log.getText()));
+                Toast.makeText(this,"Rapport copie",Toast.LENGTH_SHORT).show();
+              });
+              IntentFilter f = new IntentFilter(BluetoothDevice.ACTION_UUID);
+              if(Build.VERSION.SDK_INT>=33) registerReceiver(receiver,f,Context.RECEIVER_EXPORTED);
+              else registerReceiver(receiver,f);
+            }
+            public void onRequestPermissionsResult(int r,String[] p,int[] g) {
+              super.onRequestPermissionsResult(r,p,g);
+              if(r==1 && g.length>0 && g[0]==PackageManager.PERMISSION_GRANTED) test();
+            }
+            void test() {
+              if(running) return;
+              BluetoothManager m = getSystemService(BluetoothManager.class);
+              BluetoothAdapter a = m==null?null:m.getAdapter();
+              if(a==null || !a.isEnabled()) { add("Active le Bluetooth."); return; }
+              running=true; start.setEnabled(false); log.setText("Diagnostic : "+address);
+              try {
+                ConsumerIrManager ir=getSystemService(ConsumerIrManager.class);
+                add("Emetteur IR : "+(ir!=null && ir.hasIrEmitter()?"OUI":"NON"));
+                BluetoothDevice d=a.getRemoteDevice(address);
+                add("Type Bluetooth : "+d.getType()+" (1=classique, 2=BLE, 3=double)");
+                ParcelUuid[] cached=d.getUuids();
+                if(cached!=null) for(ParcelUuid u:cached) add("Cache : "+u);
+                add("SDP lance : "+d.fetchUuidsWithSdp());
+                handler.postDelayed(() -> {
+                  if(!running)return;
+                  try {
+                    add("Tentative GATT directe (sans ecriture)...");
+                    gatt=d.connectGatt(this,false,new BluetoothGattCallback() {
+                      public void onConnectionStateChange(BluetoothGatt g,int s,int state) {
+                        if(!running)return;
+                        add("GATT : statut "+s+", etat "+state);
+                        if(s==0 && state==BluetoothProfile.STATE_CONNECTED) g.discoverServices();
+                      }
+                      public void onServicesDiscovered(BluetoothGatt g,int s) {
+                        if(!running)return;
+                        add("Services GATT : statut "+s);
+                        if(s==0) for(BluetoothGattService svc:g.getServices()){
+                          add("Service : "+svc.getUuid());
+                          for(BluetoothGattCharacteristic c:svc.getCharacteristics())
+                            add("  "+c.getUuid()+" proprietes "+c.getProperties());
+                        }
+                      }
+                    },BluetoothDevice.TRANSPORT_LE);
+                  }catch(Exception e){add("Erreur GATT : "+e);}
+                },12000);
+              }catch(Exception e){add("Erreur : "+e);}
+              handler.postDelayed(this::finishTest,35000);
+            }
+            void finishTest(){
+              running=false;
+              if(gatt!=null){try{gatt.disconnect();gatt.close();}catch(Exception e){} gatt=null;}
+              start.setEnabled(true); add("Fin. Copie le rapport.");
+            }
+            protected void onDestroy(){
+              handler.removeCallbacksAndMessages(null); running=false;
+              if(gatt!=null){try{gatt.disconnect();gatt.close();}catch(Exception e){}}
+              unregisterReceiver(receiver); super.onDestroy();
+            }
+          }
+          JAVA
+      - name: Compiler
+        run: |
+          sdkmanager "platforms;android-35" "build-tools;34.0.0"
+          gradle :app:assembleDebug
+          cp app/build/outputs/apk/debug/app-debug.apk WEL-Diagnostic.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WEL-Diagnostic
+          path: WEL-Diagnostic.apk
+      - name: Publier APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "diagnostic-${GITHUB_RUN_NUMBER}" WEL-Diagnostic.apk --title "WEL Diagnostic" --notes "Version experimentale de diagnostic, sans commande LED."
